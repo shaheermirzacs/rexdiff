@@ -324,7 +324,6 @@ pub struct Reader {
     press: Option<(Position, bool)>,
     split: bool,
     area: Rect,
-    hscroll: usize,
     search: Option<Search>,
     hits: Vec<Hit>,
     highlight: bool,
@@ -406,7 +405,6 @@ impl Reader {
                         self.normalize_side();
                     }
                     None => {
-                        self.hscroll = 0;
                         if seek.is_none() {
                             self.first_hunk(diff);
                         }
@@ -691,14 +689,11 @@ impl Reader {
                 old_side,
             ));
         }
-        v.wraps = if split {
-            Vec::new()
-        } else {
-            diff.rows
-                .iter()
-                .map(|r| wrap_row(r, g.text_w as usize))
-                .collect()
-        };
+        v.wraps = diff
+            .rows
+            .iter()
+            .map(|r| wrap_row(r, g.text_w as usize))
+            .collect();
         let units = if split {
             self.doc.split.len()
         } else {
@@ -715,7 +710,18 @@ impl Reader {
                 if self.hidden(row) {
                     0
                 } else {
-                    v.cards_height(u) + if split { 1 } else { v.wraps[u].starts.len() }
+                    let height = if split {
+                        let s = self.doc.split[u];
+                        s.old
+                            .into_iter()
+                            .chain(s.new)
+                            .map(|r| v.wraps[r].starts.len())
+                            .max()
+                            .unwrap_or(1)
+                    } else {
+                        v.wraps[u].starts.len()
+                    };
+                    v.cards_height(u) + height
                 }
             })
             .collect();
@@ -746,8 +752,8 @@ impl Reader {
             return 0;
         }
         let unit = self.unit_of(self.cursor.row);
-        let sub = match v.wraps.get(unit) {
-            Some(w) if !self.split_active() => w
+        let sub = match v.wraps.get(self.cursor.row) {
+            Some(w) => w
                 .starts
                 .partition_point(|&s| s <= self.clamped().col)
                 .saturating_sub(1),
@@ -775,30 +781,6 @@ impl Reader {
             }
             self.settle(&mut v, cursor);
         }
-        self.pan_to_cursor();
-    }
-
-    /// Split view doesn't wrap: pans sideways to keep the cursor's column visible.
-    fn pan_to_cursor(&mut self) {
-        if self.split_active() {
-            let col = self.clamped().col;
-            let (mut at, mut x, mut cw) = (0, 0, 1);
-            for (_, n, w) in clusters(&self.doc.texts[self.cursor.row]) {
-                if at == col {
-                    cw = w.max(1);
-                    break;
-                }
-                at += n;
-                x += w;
-            }
-            // The whole cluster, so a wide one at the right edge still shows.
-            let w = self.geom().text_w as usize;
-            if x < self.hscroll {
-                self.hscroll = x;
-            } else if x + cw > self.hscroll + w {
-                self.hscroll = x + cw - w;
-            }
-        }
     }
 
     /// The selectable position shown on visual line `line`, or the nearest
@@ -823,21 +805,15 @@ impl Reader {
             };
             if let (Some(row), Some(sub)) = (row, sub.checked_sub(v.cards_height(unit)))
                 && rows.binary_search(&row).is_ok()
+                && let Some(w) = v.wraps.get(row)
+                && let Some(&start) = w.starts.get(sub)
             {
-                let col = match v.wraps.get(unit).filter(|_| !split) {
-                    Some(w) => {
-                        let (start, end) = (
-                            w.starts[sub],
-                            w.starts.get(sub + 1).copied().unwrap_or(usize::MAX),
-                        );
-                        let col = self.clamped().col;
-                        if row == self.cursor.row && (start..end).contains(&col) {
-                            col
-                        } else {
-                            start
-                        }
-                    }
-                    None => self.cursor.col,
+                let end = w.starts.get(sub + 1).copied().unwrap_or(usize::MAX);
+                let col = self.clamped().col;
+                let col = if row == self.cursor.row && (start..end).contains(&col) {
+                    col
+                } else {
+                    start
                 };
                 return Some(Position { row, col });
             }
@@ -1037,7 +1013,6 @@ impl Reader {
         };
         self.old_side = target.old_side;
         self.snap_to_side();
-        self.pan_to_cursor();
         let h = self.height();
         let mut v = self.view(diff, None);
         let cursor = self.cursor_line(&v);
@@ -1071,7 +1046,6 @@ impl Reader {
         self.reveal(row);
         self.cursor = Position { row, col: pos.col };
         self.normalize_side();
-        self.pan_to_cursor();
         let h = self.height();
         let mut v = self.view(diff, None);
         let cursor = self.cursor_line(&v);
@@ -1276,18 +1250,12 @@ impl Reader {
             return None;
         }
         let mut cell = x.saturating_sub(pane + g.text_off) as usize;
-        let mut col = 0;
-        // Only this visual line's characters: blank space after a wrapped
-        // line maps to its last character, not into the continuation.
-        let mut end = usize::MAX;
-        if let Some(w) = v.wraps.get(unit).filter(|_| !self.split_active()) {
-            col = w.starts[sub];
-            end = w.starts.get(sub + 1).copied().unwrap_or(usize::MAX);
-            if sub > 0 {
-                cell = cell.saturating_sub(w.indent);
-            }
-        } else {
-            cell += self.hscroll;
+        // Padding after the shorter side of a wrapped pair isn't source text.
+        let w = v.wraps.get(row)?;
+        let col = *w.starts.get(sub)?;
+        let end = w.starts.get(sub + 1).copied().unwrap_or(usize::MAX);
+        if sub > 0 {
+            cell = cell.saturating_sub(w.indent);
         }
         let mut at = 0;
         for (_, n, w) in clusters(&self.doc.texts[row]) {
@@ -1432,10 +1400,18 @@ impl Reader {
             }
             buf.set_string(area.x + g.width, y, "│", Style::new().fg(p.rule));
             for (x, row, old_side) in [(area.x, old, true), (area.x + g.width + 1, new, false)] {
-                match row {
-                    Some(r) => {
-                        self.draw_row(buf, &paint, x, g.width, y, r, 0, Some(old_side), None)
-                    }
+                match row.filter(|&r| sub < v.wraps[r].starts.len()) {
+                    Some(r) => self.draw_row(
+                        buf,
+                        &paint,
+                        x,
+                        g.width,
+                        y,
+                        r,
+                        sub,
+                        Some(old_side),
+                        v.wraps.get(r),
+                    ),
                     None => buf.set_style(Rect::new(x, y, g.width, 1), Style::new().bg(p.sel_bg)),
                 }
             }
@@ -1596,7 +1572,6 @@ impl Reader {
             ),
             None => (0, usize::MAX, 0),
         };
-        let mut skip = if side.is_some() { self.hscroll } else { 0 };
         let mut cx = text_x + indent as u16;
         let mut col = 0;
         let (mut segs, mut seg_end, mut style) = (row.segs.iter(), 0, base);
@@ -1624,14 +1599,6 @@ impl Reader {
                 break;
             }
             if col >= from {
-                if skip > 0 {
-                    // A wide cluster cut by the scroll leaves its visible
-                    // cells blank, so cells line up with clicks.
-                    cx += w.saturating_sub(skip) as u16;
-                    skip = skip.saturating_sub(w);
-                    col += n;
-                    continue;
-                }
                 if cx + w as u16 > right {
                     break;
                 }
@@ -1662,7 +1629,7 @@ impl Reader {
             }
             col += n;
         }
-        if cursor_here && sub == 0 && self.len(r) == 0 && side.is_none_or(|_| self.hscroll == 0) {
+        if cursor_here && sub == 0 && self.len(r) == 0 {
             buf.set_style(
                 Rect::new(text_x, y, 1, 1),
                 base.add_modifier(Modifier::REVERSED),
@@ -1978,24 +1945,6 @@ mod tests {
         r.set_side(&d, true);
         r.motion(&d, Motion::Top);
         assert_eq!(r.cursor().row, 1);
-        // Split view doesn't wrap: moving along a long line pans to keep the cursor visible.
-        let long = diff(vec![
-            row(Hunk, None, None, "@@ -1 +1 @@"),
-            row(Add, None, Some(1), &"x".repeat(200)),
-        ]);
-        let mut r = reader(&long, 160);
-        r.toggle_split();
-        r.motion(&long, Motion::LineEnd);
-        assert_eq!(
-            r.hscroll,
-            200 - r.geom().text_w as usize,
-            "the line end sits at the right edge"
-        );
-        r.first_hunk(&long);
-        assert_eq!(r.hscroll, 0, "a hunk jump brings column 0 back into view");
-        r.motion(&long, Motion::LineEnd);
-        r.motion(&long, Motion::LineStart);
-        assert_eq!(r.hscroll, 0);
     }
 
     #[test]
@@ -2084,44 +2033,76 @@ mod tests {
     }
 
     #[test]
-    fn split_panning_keeps_wide_clusters_whole() {
+    fn split_wrapping_aligns_rows_and_preserves_source_coordinates() {
         use RowKind::*;
-        // Width 47 splits into 16-column text areas; the new pane's text
-        // starts at x=30 and ends before x=46.
-        let screen = |r: &Reader, d: &FileDiff| {
-            let mut buf = Buffer::empty(Rect::new(0, 0, 47, 12));
-            r.draw(buf.area, d, &[], &Palette::from(None), true, &mut buf);
-            buf
+        // Each side has 16 text columns. Unequal wraps pad the shorter side.
+        let d = diff(vec![
+            row(Hunk, None, None, "@@ -1,3 +1,2 @@"),
+            row(Del, Some(1), None, "alpha beta gamma delta"),
+            row(Del, Some(2), None, &format!("{}a", "中".repeat(20))),
+            row(Add, None, Some(1), "new"),
+            row(Ctx, Some(3), Some(2), "tail"),
+        ]);
+        let mut r = reader(&d, 47);
+        r.toggle_split();
+        let mut buf = Buffer::empty(r.area);
+        r.draw(r.area, &d, &[], &Palette::from(None), true, &mut buf);
+        let text = |x, y, width| {
+            (x..x + width)
+                .map(|x| buf[(x, y)].symbol())
+                .collect::<String>()
         };
-        let d = diff(vec![row(
-            Ctx,
-            Some(1),
-            Some(1),
-            &format!("{}中", "a".repeat(20)),
-        )]);
-        let mut r = reader(&d, 47);
-        r.toggle_split();
-        assert_eq!(r.geom().text_w, 16);
-        r.motion(&d, Motion::LineEnd);
+        assert_eq!(text(6, 2, 11), "alpha beta ");
+        assert_eq!(text(6, 3, 11), "gamma delta");
+        assert_eq!(text(30, 2, 3), "new");
+        assert_eq!(text(30, 3, 3), "   ");
+        assert_eq!(text(6, 7, 4), "tail");
+        assert_eq!(text(30, 7, 4), "tail", "paired rows stay aligned");
+        assert_eq!(buf[(2, 2)].symbol(), "1");
         assert_eq!(
-            screen(&r, &d)[(44, 1)].symbol(),
-            "中",
-            "the cursor's wide cluster shows"
+            buf[(2, 3)].symbol(),
+            " ",
+            "continuations have no line number"
         );
-        // An odd scroll cuts a wide cluster: clicks match what's painted.
-        let d = diff(vec![row(
-            Ctx,
-            Some(1),
-            Some(1),
-            &format!("{}a", "中".repeat(20)),
-        )]);
-        let mut r = reader(&d, 47);
-        r.toggle_split();
+        assert!(!r.click(&d, 30, 3), "wrapped padding isn't selectable");
+        assert!(!r.click(&d, 30, 4), "missing-side filler isn't selectable");
+        assert!(r.click(&d, 6, 3));
+        assert_eq!(r.cursor(), Position { row: 1, col: 11 });
+        r.drag(&d, 10, 3);
+        assert_eq!(r.capture(), Some((vec![(1, "gamma".into())], true)));
+        assert!(r.click(&d, 6, 5));
+        assert_eq!(r.cursor(), Position { row: 2, col: 8 });
+        r.drag(&d, 14, 6);
+        assert_eq!(
+            r.capture(),
+            Some((vec![(2, format!("{}a", "中".repeat(12)))], true)),
+            "selection across wraps keeps source text without inserted newlines"
+        );
+        r.clear_selection();
         r.motion(&d, Motion::LineEnd);
-        assert_eq!(r.hscroll, 25);
-        assert_eq!(screen(&r, &d)[(31, 1)].symbol(), "中");
-        assert!(r.click(&d, 31, 1));
-        assert_eq!(r.cursor().col, 13);
+        assert_eq!(r.cursor(), Position { row: 2, col: 20 });
+        r.resize(Rect::new(0, 0, 81, 12));
+        assert_eq!(r.cursor(), Position { row: 2, col: 20 });
+        r.resize(Rect::new(0, 0, 47, 12));
+        r.search(&d, "delta").unwrap();
+        assert_eq!(r.cursor(), Position { row: 1, col: 17 });
+        r.toggle_fold(&d);
+        assert_eq!(r.cursor().row, 0);
+        r.toggle_fold(&d);
+        assert_eq!(r.cursor().row, 1);
+        let long = diff(vec![row(Ctx, Some(1), Some(1), &"aaaa ".repeat(60))]);
+        let mut r = reader(&long, 47);
+        r.toggle_split();
+        r.motion(&long, Motion::HalfDown);
+        assert_eq!(r.cursor(), Position { row: 0, col: 75 });
+        r.motion(&long, Motion::Top);
+        r.motion(&long, Motion::ScrollDown);
+        assert_eq!(r.cursor(), Position { row: 0, col: 15 });
+        r.motion(&long, Motion::LineEnd);
+        let mut buf = Buffer::empty(r.area);
+        r.draw(r.area, &long, &[], &Palette::from(None), true, &mut buf);
+        assert_eq!(buf[(44, 11)].symbol(), " ");
+        assert!(buf[(44, 11)].modifier.contains(Modifier::REVERSED));
     }
 
     #[test]

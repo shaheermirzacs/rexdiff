@@ -830,7 +830,7 @@ impl App {
         self.seek_to(path, PendingSeek::FirstHunk);
     }
 
-    /// Enter, Tab, clicks, the picker, and `{` `}`: focus the reader at the
+    /// Enter, clicks, the picker, and `{` `}`: focus the reader at the
     /// first hunk, even when the file is already showing.
     fn activate(&mut self, path: String) {
         self.set_focus(Focus::Reader);
@@ -1489,7 +1489,7 @@ impl App {
         }
     }
 
-    /// Up/down, paging, and `g` / `G` move the focused list or the reader.
+    /// Up/down and paging move the focused pane; file bounds also work from the tree.
     fn navigate(&mut self, action: Action) {
         let to = |at: usize, len: usize, page: usize| {
             let page = page.max(2) as isize;
@@ -1522,7 +1522,7 @@ impl App {
                 self.note_sel = to(self.note_sel, self.notes.len(), 4);
                 self.preview_note();
             }
-            (View::Changes, Focus::Tree) => {
+            (View::Changes, Focus::Tree) if !matches!(action, Action::Top | Action::Bottom) => {
                 let target = to(
                     self.cursor,
                     self.rows.len(),
@@ -1530,7 +1530,7 @@ impl App {
                 );
                 self.move_row(target as isize - self.cursor as isize);
             }
-            (View::Changes, Focus::Reader) => {
+            (View::Changes, Focus::Reader | Focus::Tree) => {
                 let motion = match action {
                     Action::Top => Motion::Top,
                     Action::Bottom => Motion::Bottom,
@@ -1546,12 +1546,12 @@ impl App {
         }
     }
 
-    /// Tab / Shift-Tab through the visible panes. Tab on a file in the tree
-    /// opens it at its first hunk.
+    /// Tab / Shift-Tab through the visible panes, keeping the current file's place.
     fn cycle_focus(&mut self, forward: bool) {
         if forward
             && self.focus == Focus::Tree
             && let Some(Item::File { idx, .. }) = self.rows.get(self.cursor).map(|r| &r.item)
+            && self.active.as_deref() != Some(self.files()[*idx].path.as_str())
         {
             let path = self.files()[*idx].path.clone();
             return self.activate(path);
@@ -1600,10 +1600,11 @@ impl App {
             return;
         }
         self.cached.clear();
-        if self.comparison.is_some() {
+        let _ = self.jobs.send(Job::Reload);
+        if self.comparison.as_ref().is_some_and(|c| !c.is_commit) {
+            self.open_review(None);
+        } else if self.comparison.is_some() {
             self.request_diff();
-        } else {
-            let _ = self.jobs.send(Job::Reload);
         }
     }
 
@@ -4426,6 +4427,35 @@ mod tests {
                 .contains(&comparison.tip.to_string())
         );
         app.on_note_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        app.comparison.as_mut().unwrap().is_commit = false;
+        app.on_key(ch('r'));
+        assert!(matches!(rx.recv().unwrap(), Job::Reload));
+        let Job::Review {
+            request: refreshed,
+            commit: None,
+            ..
+        } = rx.recv().unwrap()
+        else {
+            panic!("reload must resolve the branch target again");
+        };
+        let mut retargeted = comparison.clone();
+        retargeted.is_commit = false;
+        retargeted.label = "new-target...feature".into();
+        let mut updated = snap();
+        updated.branch = retargeted.label.clone();
+        updated.files[0].path = "retargeted.rs".into();
+        app.on_msg(Msg::Review {
+            request: refreshed,
+            result: Ok((retargeted, updated)),
+        });
+        assert_eq!(app.active.as_deref(), Some("retargeted.rs"));
+        assert_eq!(
+            app.comparison.as_ref().unwrap().label,
+            "new-target...feature"
+        );
+        assert!(
+            matches!(rx.recv().unwrap(), Job::ReviewDiff { path, .. } if path == "retargeted.rs")
+        );
         app.on_key(KeyEvent::new(KeyCode::Char('W'), KeyModifiers::NONE));
         assert!(matches!(rx.recv().unwrap(), Job::Refresh));
         app.on_msg(Msg::Review {
@@ -4627,10 +4657,40 @@ mod tests {
         assert_eq!(app.reader.cursor().row, 6);
         app.on_key(key(KeyCode::BackTab));
         assert_eq!((app.focus, app.reader.cursor().row), (Focus::Tree, 6));
-        // Tab on the same, cached file opens it at its first hunk again.
+        // Hunk navigation in the tree and Tab keep the reader's place.
+        app.on_key(ch('['));
+        assert_eq!((app.focus, app.reader.cursor().row), (Focus::Tree, 2));
+        app.on_key(ch(']'));
+        assert_eq!((app.focus, app.reader.cursor().row), (Focus::Tree, 6));
+        let tree_cursor = app.cursor;
+        for code in [KeyCode::Char('g'), KeyCode::Home] {
+            app.on_key(key(code));
+            assert_eq!((app.focus, app.reader.cursor().row), (Focus::Tree, 1));
+            assert_eq!(app.cursor, tree_cursor);
+        }
+        for code in [KeyCode::Char('G'), KeyCode::End] {
+            app.on_key(key(code));
+            assert_eq!((app.focus, app.reader.cursor().row), (Focus::Tree, 6));
+            assert_eq!(app.cursor, tree_cursor);
+        }
         app.on_key(key(KeyCode::Tab));
-        assert_eq!((app.focus, app.reader.cursor().row), (Focus::Reader, 2));
+        assert_eq!((app.focus, app.reader.cursor().row), (Focus::Reader, 6));
         assert!(requested(&rx).is_empty());
+        // A tree rebuild can select another file without changing the preview.
+        app.on_key(key(KeyCode::BackTab));
+        app.rebuild(Some("src/b.rs"));
+        app.on_key(key(KeyCode::Tab));
+        assert_eq!(
+            (app.active.as_deref(), app.focus, app.reader.cursor().row),
+            (Some("src/b.rs"), Focus::Reader, 2)
+        );
+        app.on_key(key(KeyCode::BackTab));
+        app.on_key(ch('j'));
+        app.on_key(key(KeyCode::Tab));
+        assert_eq!(
+            (app.active.as_deref(), app.focus),
+            (Some("src/c.rs"), Focus::Reader)
+        );
         // `}` follows tree order; stale and late results never take focus or the file.
         app.on_key(ch('}'));
         assert_eq!(
@@ -4652,7 +4712,9 @@ mod tests {
         show(&mut app, "a.rs", hunks());
         assert_eq!((app.focus, app.reader.cursor().row), (Focus::Tree, 2));
         // Enter on a folder folds it; `}` expands it again and selects the file.
-        app.on_key(ch('g'));
+        for _ in 0..3 {
+            app.on_key(ch('k'));
+        }
         assert_eq!(app.cursor, 0);
         app.on_key(key(KeyCode::Enter));
         assert_eq!(

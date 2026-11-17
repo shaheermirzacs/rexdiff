@@ -56,6 +56,12 @@ pub struct Comparison {
     pub label: String,
 }
 
+struct ReviewBase {
+    branch: String,
+    reference: String,
+    notice: &'static str,
+}
+
 impl Comparison {
     pub fn revision(&self) -> u64 {
         use std::hash::{Hash, Hasher};
@@ -219,6 +225,7 @@ pub fn run_worker(cwd: PathBuf, rx: Receiver<Job>, tx: Sender<Msg>) {
     let hl = Highlighter::new();
     let mut repo: Option<Repository> = None;
     let mut cache: Vec<(String, u64, u32, FileDiff)> = Vec::new();
+    let mut review_base = None;
     let mut pending = std::collections::VecDeque::new();
 
     while let Some(first) = pending.pop_front().or_else(|| rx.recv().ok()) {
@@ -238,6 +245,7 @@ pub fn run_worker(cwd: PathBuf, rx: Receiver<Job>, tx: Sender<Msg>) {
                 Job::Review { .. } | Job::ReviewDiff { .. } => reviews.push(job),
                 Job::Reload => {
                     cache.clear();
+                    review_base = None;
                     refresh = true;
                 }
                 Job::Branches => branches = true,
@@ -277,7 +285,18 @@ pub fn run_worker(cwd: PathBuf, rx: Receiver<Job>, tx: Sender<Msg>) {
                     commit,
                     base,
                 } => {
-                    let result = comparison(r, commit.as_deref(), &base)
+                    let base = if commit.is_none() && base.trim().is_empty() {
+                        automatic_base(r, &mut review_base)
+                            .map(|b| (b.reference.as_str(), b.notice))
+                    } else {
+                        Ok((base.as_str(), ""))
+                    };
+                    let result = base
+                        .and_then(|(base, notice)| {
+                            let mut c = comparison(r, commit.as_deref(), base)?;
+                            c.label.push_str(notice);
+                            Ok(c)
+                        })
                         .and_then(|c| comparison_snapshot(r, &c).map(|s| (c, s)))
                         .map_err(|e| e.message().to_string());
                     let _ = tx.send(Msg::Review { request, result });
@@ -991,6 +1010,163 @@ fn staged_states(repo: &Repository) -> HashMap<String, Staged> {
         .collect()
 }
 
+/// Optional GitLab metadata. Keep network lookup off the UI thread and bounded.
+fn mr_targets(repo: &Repository) -> Result<(String, Vec<String>), String> {
+    let head = repo.head().map_err(|e| e.to_string())?;
+    if !head.is_branch() {
+        return Ok((String::new(), Vec::new()));
+    }
+    let branch = head.shorthand().map_err(|e| e.to_string())?;
+    let remote = repo
+        .config()
+        .ok()
+        .and_then(|c| c.get_string(&format!("branch.{branch}.remote")).ok())
+        .unwrap_or_else(|| "origin".into());
+    let Ok(r) = repo.find_remote(&remote) else {
+        return Ok((remote, Vec::new()));
+    };
+    let url = r.url().map_err(|e| e.to_string())?;
+    let mut child = Command::new("glab")
+        .args([
+            "mr",
+            "list",
+            "--source-branch",
+            branch,
+            "--per-page",
+            "2",
+            "--output",
+            "json",
+            "--jq",
+            "map(.target_branch)",
+            "--repo",
+            url,
+        ])
+        .current_dir(repo.workdir().unwrap_or(repo.path()))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while child.try_wait().map_err(|e| e.to_string())?.is_none() {
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("MR lookup timed out".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err("MR lookup failed".into());
+    }
+    let targets = serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())?;
+    Ok((remote, targets))
+}
+
+/// Git has no definitive parent branch: use a different-name upstream or a
+/// named creation reflog entry, never the branch's own published counterpart.
+fn branch_source(repo: &Repository) -> Option<String> {
+    let head = repo.head().ok().filter(|h| h.is_branch())?;
+    let name = head.shorthand().ok()?;
+    let config = repo.config().ok()?;
+    if let Ok(merge) = config.get_string(&format!("branch.{name}.merge"))
+        && Some(merge.as_str()) != head.name().ok()
+        && let Ok(remote) = config.get_string(&format!("branch.{name}.remote"))
+    {
+        let reference = if remote == "." {
+            merge
+        } else {
+            format!(
+                "refs/remotes/{remote}/{}",
+                merge.strip_prefix("refs/heads/")?
+            )
+        };
+        if repo.find_reference(&reference).is_ok() {
+            return Some(reference);
+        }
+    }
+    let log = repo.reflog(head.name().ok()?).ok()?;
+    let entry = log.get(log.len().checked_sub(1)?)?;
+    let source = entry
+        .message()
+        .ok()??
+        .strip_prefix("branch: Created from ")?;
+    if source == "HEAD" || source == name {
+        return None;
+    }
+    [
+        format!("refs/heads/{source}"),
+        format!("refs/remotes/{source}"),
+    ]
+    .into_iter()
+    .find(|r| repo.find_reference(r).is_ok())
+}
+
+fn local_base(repo: &Repository) -> Result<String, git2::Error> {
+    if let Some(source) = branch_source(repo) {
+        return Ok(source);
+    }
+    let remote_default = repo
+        .references_glob("refs/remotes/*/HEAD")?
+        .flatten()
+        .find_map(|r| r.symbolic_target().ok().flatten().map(str::to_owned));
+    remote_default
+        .or_else(|| {
+            [
+                "refs/remotes/origin/main",
+                "refs/remotes/origin/master",
+                "refs/heads/main",
+                "refs/heads/master",
+            ]
+            .into_iter()
+            .find(|name| repo.find_reference(name).is_ok())
+            .map(str::to_owned)
+        })
+        .ok_or_else(|| {
+            git2::Error::from_str("No default branch found; press B and enter a base branch")
+        })
+}
+
+/// One repository per worker; switching branches or reloading drops the cached name.
+fn automatic_base<'a>(
+    repo: &Repository,
+    cache: &'a mut Option<ReviewBase>,
+) -> Result<&'a ReviewBase, git2::Error> {
+    let head = repo.head()?;
+    let branch = head.name()?;
+    if !cache.as_ref().is_some_and(|b| b.branch == branch) {
+        let mut notice = "";
+        let reference = match mr_targets(repo) {
+            Ok((remote, targets)) => match targets.as_slice() {
+                [] => local_base(repo)?,
+                [target] => [
+                    format!("refs/remotes/{remote}/{target}"),
+                    format!("refs/heads/{target}"),
+                ]
+                .into_iter()
+                .find(|r| repo.find_reference(r).is_ok())
+                .ok_or_else(|| git2::Error::from_str(&format!(
+                    "MR target {target} is not available locally; fetch it or press B to choose a base"
+                )))?,
+                _ => return Err(git2::Error::from_str(
+                    "Multiple open MRs for this branch; press B to choose a base"
+                )),
+            },
+            Err(_) => {
+                notice = " · MR lookup unavailable";
+                local_base(repo)?
+            }
+        };
+        *cache = Some(ReviewBase {
+            branch: branch.to_owned(),
+            reference,
+            notice,
+        });
+    }
+    Ok(cache.as_ref().unwrap())
+}
+
 fn comparison(
     repo: &Repository,
     commit: Option<&str>,
@@ -1015,25 +1191,7 @@ fn comparison(
         });
     }
     let base = if base.trim().is_empty() {
-        let remote_default = repo
-            .references_glob("refs/remotes/*/HEAD")?
-            .flatten()
-            .find_map(|r| r.symbolic_target().ok().flatten().map(str::to_owned));
-        remote_default
-            .or_else(|| {
-                [
-                    "refs/remotes/origin/main",
-                    "refs/remotes/origin/master",
-                    "refs/heads/main",
-                    "refs/heads/master",
-                ]
-                .into_iter()
-                .find(|name| repo.find_reference(name).is_ok())
-                .map(str::to_owned)
-            })
-            .ok_or_else(|| {
-                git2::Error::from_str("No default branch found; press B and enter a base branch")
-            })?
+        local_base(repo)?
     } else {
         base.trim().to_string()
     };
@@ -1664,6 +1822,69 @@ mod tests {
                 .files
                 .is_empty()
         );
+        // A stacked branch excludes the parent branch's changes.
+        repo.reference("refs/heads/parent", first, true, "fixture")
+            .unwrap();
+        repo.reference(
+            "refs/heads/stacked",
+            tip,
+            true,
+            "branch: Created from parent",
+        )
+        .unwrap();
+        repo.set_head("refs/heads/stacked").unwrap();
+        let stacked = comparison(&repo, None, "").unwrap();
+        assert_eq!(stacked.base, Some(first));
+        assert!(
+            !comparison_snapshot(&repo, &stacked)
+                .unwrap()
+                .files
+                .iter()
+                .any(|f| f.path == "gone.txt")
+        );
+        assert_eq!(comparison(&repo, None, "main").unwrap().base, Some(root));
+        // A same-name tracking branch isn't a parent and must not produce an empty diff.
+        let mut config = repo.config().unwrap();
+        config.set_str("branch.stacked.remote", ".").unwrap();
+        config
+            .set_str("branch.stacked.merge", "refs/heads/stacked")
+            .unwrap();
+        assert_eq!(comparison(&repo, None, "").unwrap().base, Some(first));
+        // Different-name tracking also identifies the source without a creation record.
+        repo.set_head("refs/heads/feature").unwrap();
+        config.set_str("branch.feature.remote", ".").unwrap();
+        config
+            .set_str("branch.feature.merge", "refs/heads/parent")
+            .unwrap();
+        assert_eq!(comparison(&repo, None, "").unwrap().base, Some(first));
+        let mut cached_base = None;
+        let reference = automatic_base(&repo, &mut cached_base)
+            .unwrap()
+            .reference
+            .clone();
+        assert_eq!(
+            comparison(&repo, None, &reference).unwrap().base,
+            Some(first)
+        );
+        config
+            .set_str("branch.feature.merge", "refs/heads/main")
+            .unwrap();
+        let reference = &automatic_base(&repo, &mut cached_base).unwrap().reference;
+        assert_eq!(
+            comparison(&repo, None, reference).unwrap().base,
+            Some(first)
+        );
+        // Cache refs, not commits: advancing the base still updates the comparison.
+        repo.reference("refs/heads/parent", tip, true, "advance")
+            .unwrap();
+        assert_eq!(comparison(&repo, None, reference).unwrap().base, Some(tip));
+        cached_base = None;
+        let reference = &automatic_base(&repo, &mut cached_base).unwrap().reference;
+        assert_eq!(comparison(&repo, None, reference).unwrap().base, Some(root));
+        repo.set_head("refs/heads/stacked").unwrap();
+        let reference = &automatic_base(&repo, &mut cached_base).unwrap().reference;
+        assert_eq!(comparison(&repo, None, reference).unwrap().base, Some(tip));
+        repo.set_head("refs/heads/feature").unwrap();
         assert_eq!(history(&repo, "HEAD").unwrap()[0].oid, tip.to_string());
         assert_eq!(std::fs::read(dir.join(".git/index")).unwrap(), index_before);
         assert_eq!(

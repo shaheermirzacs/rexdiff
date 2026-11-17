@@ -27,12 +27,12 @@ Usage:
 In the panel (? lists every key; each key works the same in the tree, file, and notes):
   ↑↓ / j k        down / up in the focused pane (the tree previews the file)
   ← → / h l       left / right; in the tree, collapse/parent or expand/enter a folder
-  Enter / Tab     open the selected file at its first hunk (Enter folds a folder, edits a note)
-  Tab / Shift-Tab cycle the tree, file, and notes
+  Enter           open the selected file at its first hunk (fold a folder, edit a note)
+  Tab / Shift-Tab cycle the tree, file, and notes without moving the reader
   z               tree: stage/unstage a file, fold a folder; file: fold the hunk
   Space e / h / l hide/show the tree / old side / new side of a split diff
   [ ] / { }       previous / next hunk / file
-  g / G           top / bottom of the focused pane (:N jumps to source line N)
+  g / G           file start / end, even from the tree (notes: first / last note)
   0 ^ $ w b e     line and word motions in the file
   Ctrl+f/b/d/u    full/half-page movement; J K / Ctrl+e/y scroll the file
   v / V           select characters / lines; Esc clears selection, then search

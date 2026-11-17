@@ -141,9 +141,9 @@ the same table that handles them, and the footer hints stay the same as you
 switch panes.
 
 Moving through the tree previews the selected file and keeps focus in the tree.
-`Enter` or `Tab` on a file, clicking its name, the picker, `:e`, and `{` / `}`
-open it in the reader at its first changed hunk. Coming back to the tree keeps
-the reader where it was. `Enter` on a folder folds it.
+`Enter` on a file, clicking its name, the picker, `:e`, and `{` / `}`
+open it in the reader at its first changed hunk. `Tab` / `Shift-Tab` changes
+focus without moving the reader's cursor or scroll position. `Enter` on a folder folds it.
 
 The reader is native. Source line numbers and diff signs live in the gutter,
 outside selected text. `[` / `]` move between hunks (clamped at the first and
@@ -157,9 +157,9 @@ objects, operators, registers, and block selections are not available.
 
 `S` toggles stacked and side-by-side split views. Split view shows old code on
 the left and new code on the right: changed lines pair up in order, with blank
-filler on the shorter side. The panes scroll together; long lines scroll
-sideways as the cursor moves instead of wrapping. `Space h` / `Space l` (or a
-click) pick the old / new side. Narrow panes fall back to the stacked view
+filler on the shorter side. The panes scroll together; long lines word-wrap
+within each side, with aligned padding and unchanged source line numbers.
+`Space h` / `Space l` (or a click) pick the old / new side. Narrow panes fall back to the stacked view
 until there's room again. The layout choice lasts for the current session.
 
 `Space` is the leader key: `Space e` hides or shows the file tree. Space alone
@@ -170,9 +170,9 @@ does nothing.
 | `↑` `↓` / `j` `k` | Down / up in the focused pane; the tree previews the file |
 | `←` `→` / `h` `l` | Left / right; in the tree, collapse/go to parent or expand/enter a folder |
 | `z` | Tree: stage/unstage a changed file, fold a folder (unchanged/ignored files are read-only). Reader: fold the hunk |
-| `Enter` / `Tab` | Open the tree's file at its first hunk (`Enter` folds a folder, edits a note) |
-| `Tab` / `Shift-Tab` | Cycle the tree, reader, and notes |
-| `g` / `G`, `Home` / `End` | Top / bottom of the focused pane |
+| `Enter` | Open the tree's file at its first hunk (fold a folder, edit a note) |
+| `Tab` / `Shift-Tab` | Cycle the tree, reader, and notes without moving the reader |
+| `g` / `G`, `Home` / `End` | File start / end, even from the tree; notes: first / last note |
 | `Ctrl+f/b`, `Ctrl+d/u`, `PgDn` / `PgUp` | Full/half-page movement in the focused pane |
 | `[` / `]`, `{` / `}` | Previous / next hunk, previous / next file |
 | `Space e` / `Space h` / `Space l` | Hide/show the tree; old / new side of a split diff |
@@ -364,11 +364,22 @@ In a branch diff, `Esc` returns to working changes instead; `D` is omitted
 from that view's footer because the branch diff is already open.
 
 `D` from Changes or History shows the checked-out branch's combined changes,
-like a PR/MR diff: merge base of the base branch and HEAD through HEAD. The
-default base is the remote default branch when available, falling back to
-`origin/main`, `origin/master`, `main`, or `master`. Press `B` to enter another
-base; an empty base uses automatic selection again. These views use local Git
-objects, so fetch through Branches (`2`, then `f`) to update remote references.
+like an MR diff: merge base of the base branch and HEAD through HEAD. Automatic
+selection first asks `glab` for the checked-out branch's open MR target (including
+stacked MRs). Without an MR, it uses a different-name upstream or a named branch
+creation reflog entry, then the remote default branch, `origin/main`,
+`origin/master`, `main`, or `master`. Git does not always record a branch's source.
+Install and authenticate `glab` for MR detection; lookup failures are marked in
+the comparison header. Multiple matching MRs or a missing local MR target require
+an explicit base or a fetch, rather than silently comparing against the default.
+Press `B` to override the base; an empty base restores automatic selection.
+The resolved base is cached per repository/current branch for the panel session.
+Repeated comparisons avoid another GitLab lookup; `r` / `:reload` or switching
+branches refreshes detection. The cache holds a ref name, not a commit, so fetched
+or newly committed changes still use the latest local objects. If an MR is
+retargeted while the panel is open, press `r` to detect its new target.
+Diffs still use local Git objects: fetch through Branches (`2`, then `f`) to
+update remote references.
 
 Review views never check out a commit or modify files or the index. Staging,
 discarding, and committing are disabled there. Search, selection, annotations,
